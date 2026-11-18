@@ -1,0 +1,150 @@
+name: build
+
+# Daily: if upstream has a release we have not built, apply the patch, build libr4d.so and publish
+# it as a release and as an image on top of the official one.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream version to build (e.g. 2.1.0). Empty: the newest tag."
+        required: false
+      force:
+        description: "Rebuild even if the release exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+  issues: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://codeberg.org/StillDeadcode/radiance.git
+  UPSTREAM_IMAGE: stilldeadcode/radiance
+  IMAGE: ghcr.io/${{ github.repository }}
+  CACHE: ghcr.io/${{ github.repository }}-cache
+  GPU_TARGETS: gfx1201   # libr4d is RDNA4-only upstream
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${WANT:-}" ]; then
+            v="$WANT"
+          else
+            v=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | sed 's|.*refs/tags/v||' \
+                | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          echo "$v" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "bad version: $v"; exit 1; }
+          if [ "${FORCE:-false}" != true ] && gh release view "v$v" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$v already built"; exit 0
+          fi
+          # The image we patch must exist before we can publish on top of it.
+          if ! curl -fsS "https://hub.docker.com/v2/repositories/$UPSTREAM_IMAGE/tags/$v" >/dev/null; then
+            echo "$UPSTREAM_IMAGE:$v not on Docker Hub yet"; exit 0
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      V: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+                      /usr/local/share/boost /usr/local/.ghcup
+          sudo docker image prune -af
+          df -h /
+
+      - name: Fetch upstream and apply the patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "v$V" "$UPSTREAM" upstream
+          cd upstream
+          git -c user.name=ci -c user.email=ci@localhost am ../patches/*.patch && exit 0
+          title="Patch does not apply to v$V"
+          if ! gh issue list -R "$GITHUB_REPOSITORY" --state open --search "$title in:title" \
+               --json number --jq '.[0].number' | grep -q .; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+              --body "The revert of b264e9b no longer applies to upstream v$V. Upstream changed \`libr4d/r4d_attn_prefill_h256_gqa6.hip\`; the patch needs updating by hand. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+          exit 1
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build libr4d.so
+        run: |
+          set -euo pipefail
+          cat ci/extract.Dockerfile >> upstream/Dockerfile
+          docker buildx build upstream \
+            --target libr4d-out \
+            --build-arg GPU_TARGETS="$GPU_TARGETS" \
+            --cache-from type=registry,ref=$CACHE:buildcache \
+            --cache-to type=registry,ref=$CACHE:buildcache,mode=max,ignore-error=true \
+            --output type=local,dest=out
+          ls -l out/libr4d.so
+          cp out/libr4d.so libr4d.so
+          sha256sum libr4d.so > libr4d.so.sha256
+          cat libr4d.so.sha256
+
+      - name: Publish the image
+        run: |
+          set -euo pipefail
+          docker buildx build . --push \
+            --build-arg RADIANCE_VERSION="$V" \
+            -t "$IMAGE:$V"
+          # :latest only follows the newest version.
+          newest=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | sed 's|.*refs/tags/v||' \
+                   | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [ "$V" = "$newest" ]; then
+            docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$V"
+          fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          radiance $V with commit b264e9b reverted in \`libr4d.so\`.
+
+          - Image: \`$IMAGE:$V\` (the official \`$UPSTREAM_IMAGE:$V\` with this \`libr4d.so\`)
+          - Library only: \`libr4d.so\` below, for \`/opt/radiance/share/radiance/kernels/libr4d.so\`.
+            It only works with the $V image.
+          - sha256: \`$(cut -d' ' -f1 libr4d.so.sha256)\`
+
+          Built by CI without a GPU: it compiles, it has not run. See the README for the versions
+          tested on hardware.
+          EOF
+          gh release delete "v$V" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+          gh release create "v$V" -R "$GITHUB_REPOSITORY" --title "radiance $V (wave rescale)" \
+            --notes-file notes.md libr4d.so libr4d.so.sha256
