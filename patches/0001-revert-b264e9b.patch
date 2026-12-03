@@ -1,6 +1,6 @@
-From 4ebaf9cf4b495c82600dfbd06b3bc6a2d0f66a93 Mon Sep 17 00:00:00 2001
+From 72427b94606a0ebb566829bd0872c44e63367d1e Mon Sep 17 00:00:00 2001
 From: Millaguie <millaguie@users.noreply.codeberg.org>
-Date: Mon, 16 Nov 2026 01:47:35 +0100
+Date: Thu, 3 Dec 2026 17:58:31 +0100
 Subject: [PATCH] Revert "Scale the prefill softmax by row, not by wave"
 
 This reverts commit b264e9bd0c96e0c4aadabd60dd7b619cd2993240.
@@ -10,10 +10,10 @@ This reverts commit b264e9bd0c96e0c4aadabd60dd7b619cd2993240.
  2 files changed, 7 insertions(+), 136 deletions(-)
 
 diff --git a/libr4d/r4d_attn_prefill_h256_gqa6.hip b/libr4d/r4d_attn_prefill_h256_gqa6.hip
-index 6d2e9c0..5dcb9dd 100644
+index c9671eb..6a894ba 100644
 --- a/libr4d/r4d_attn_prefill_h256_gqa6.hip
 +++ b/libr4d/r4d_attn_prefill_h256_gqa6.hip
-@@ -631,13 +631,13 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
+@@ -696,13 +696,13 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
              float smax = sc[0];
              #pragma unroll
              for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
@@ -35,10 +35,10 @@ index 6d2e9c0..5dcb9dd 100644
                  #pragma unroll
                  for (int dt = 0; dt < NKS; ++dt)
 diff --git a/libr4d/r4d_selftest.cpp b/libr4d/r4d_selftest.cpp
-index 2745115..faf787c 100644
+index 39491e0..a55bb66 100644
 --- a/libr4d/r4d_selftest.cpp
 +++ b/libr4d/r4d_selftest.cpp
-@@ -1735,132 +1735,6 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
+@@ -1843,132 +1843,6 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
      dfree_all();
  }
  
@@ -168,10 +168,10 @@ index 2745115..faf787c 100644
 -    dfree_all();
 -}
 -
- /* A mixed step's attention as the engine issues it (AttnGatedFP8::step's per-band issue) at
+ /* A mixed step's attention as the engine issues it (AttnGatedQ::step's per-band issue) at
   * geometry `g` (Qwen3.8-27B's per-rank production geometry for kSplitG6): `nd` decode sequences of
   * the widest verify blocks the decode row holds (64 / gqa query rows and the two below: 8-10 at
-@@ -30508,9 +30382,6 @@ static void device_phase(const Plugin& pl) {
+@@ -37480,9 +37354,6 @@ static void device_phase(const Plugin& pl) {
          attn_split_case(pl, g, n, kv, { { 53, 12000 } }, 16, true, 8, 0);
          attn_split_case(pl, g, n, kv, { { 64, 9000 }, { 11, 8192 } }, 6, true, 3, 0);
          attn_split_scratch_case(pl, g, n, kv);
