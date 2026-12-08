@@ -1,19 +1,19 @@
-From 72427b94606a0ebb566829bd0872c44e63367d1e Mon Sep 17 00:00:00 2001
+From e369927962c58327e50dd25b90a716e816bd4686 Mon Sep 17 00:00:00 2001
 From: Millaguie <millaguie@users.noreply.codeberg.org>
-Date: Thu, 3 Dec 2026 17:58:31 +0100
+Date: Tue, 8 Dec 2026 18:17:42 +0100
 Subject: [PATCH] Revert "Scale the prefill softmax by row, not by wave"
 
-This reverts commit b264e9bd0c96e0c4aadabd60dd7b619cd2993240.
+This reverts commit b264e9bd0c96e0c4aadabd60dd7b619cd2993240 on top of v2.6.0. The attn_prefill_rows_case selftest checks the reverted behaviour, so it goes too.
 ---
- libr4d/r4d_attn_prefill_h256_gqa6.hip |  14 +--
- libr4d/r4d_selftest.cpp               | 129 --------------------------
- 2 files changed, 7 insertions(+), 136 deletions(-)
+ libr4d/r4d_attn_prefill_h256_gqa6.hip |  14 ++--
+ libr4d/r4d_selftest.cpp               | 114 --------------------------
+ 2 files changed, 7 insertions(+), 121 deletions(-)
 
 diff --git a/libr4d/r4d_attn_prefill_h256_gqa6.hip b/libr4d/r4d_attn_prefill_h256_gqa6.hip
-index c9671eb..6a894ba 100644
+index cf01f6b..bd68ee8 100644
 --- a/libr4d/r4d_attn_prefill_h256_gqa6.hip
 +++ b/libr4d/r4d_attn_prefill_h256_gqa6.hip
-@@ -696,13 +696,13 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
+@@ -747,13 +747,13 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
              float smax = sc[0];
              #pragma unroll
              for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
@@ -35,10 +35,10 @@ index c9671eb..6a894ba 100644
                  #pragma unroll
                  for (int dt = 0; dt < NKS; ++dt)
 diff --git a/libr4d/r4d_selftest.cpp b/libr4d/r4d_selftest.cpp
-index 39491e0..a55bb66 100644
+index b890a47..41b052b 100644
 --- a/libr4d/r4d_selftest.cpp
 +++ b/libr4d/r4d_selftest.cpp
-@@ -1843,132 +1843,6 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
+@@ -2017,119 +2017,6 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
      dfree_all();
  }
  
@@ -65,8 +65,7 @@ index 39491e0..a55bb66 100644
 - * split's merge against its unsplit run is attn_split_case's). */
 -static void attn_prefill_rows_case(const Plugin& pl, const SplitGeo& g, const char* name) {
 -    if (!sel(name) && !sel("attn_prefill_rows")) return;
--    const RadKernelInfo* r = find(pl, name);
--    if (!r) { ok(name, false, "row absent"); return; }
+-    FIND_ROW_OR_RETURN(r, pl, name);
 -    /* The three put the short launch's last row at the first, second and third quarter of a
 -     * workgroup's 96 rows, so its wave has mates at every wave width: 57 leaves the last row one
 -     * from the bottom (a wave of two, at gqa 8), 58 two (a wave of four, at gqa 4), 105 one from
@@ -79,10 +78,8 @@ index 39491e0..a55bb66 100644
 -     * grows with the position, so every tile climbs. */
 -    std::vector<uint16_t> qh((size_t)q_max * q_heads * head_dim, h_to_bf16(0.5f));
 -    const size_t on = (size_t)q_max * q_heads * head_dim;
--    void* d_q  = dalloc(on * 2);
--    void* d_kv = dalloc((size_t)mb * kv_heads * bs * rowe * 2);
--    void* d_a  = dalloc(on * 2);
--    void* d_b  = dalloc(on * 2);
+-    void* d_q  = dalloc(on * 2), *d_kv = dalloc((size_t)mb * kv_heads * bs * rowe * 2);
+-    void* d_a  = dalloc(on * 2), *d_b  = dalloc(on * 2);
 -    if (!d_q || !d_kv || !d_a || !d_b) {
 -        ok(name, false, fmt("%s kv%lld rows: hipMalloc failed", name, (long long)kv_heads).c_str());
 -        dfree_all(); return;
@@ -92,26 +89,16 @@ index 39491e0..a55bb66 100644
 -    auto run = [&](int64_t n, void* out) {
 -        st_memset(out, 0xff, (size_t)n * q_heads * head_dim * 2);
 -        const std::vector<int32_t> bt = iota_i32((n + bs - 1) / bs), used = { (int32_t)n };
--        std::vector<RadTensor> ts = {
--            T(d_q,  RAD_BF16, { n, q_heads, head_dim }),
+-        std::vector<RadTensor> ts = { T(d_q,  RAD_BF16, { n, q_heads, head_dim }),
 -            T(d_kv, RAD_BF16, { (int64_t)bt.size(), kv_heads, bs, rowe }),
--            TI32({ 1, (int64_t)bt.size() }, bt),
--            TI32({ 1 }, used),
--            TF32({ 1, kv_heads }, 1.0f),
--            TF32({ 1, kv_heads }, 1.0f),
--            T(nullptr, RAD_I32, { 2 }),
--            T(out, RAD_BF16, { n, q_heads, head_dim }),
--        };
+-            TI32({ 1, (int64_t)bt.size() }, bt), TI32({ 1 }, used), TF32({ 1, kv_heads }, 1.0f),
+-            TF32({ 1, kv_heads }, 1.0f), T(nullptr, RAD_I32, { 2 }),
+-            T(out, RAD_BF16, { n, q_heads, head_dim }) };
 -        absent(ts[4]); absent(ts[5]); absent(ts[6]);   /* bf16 cache, one sequence */
--        std::vector<RadParam> ps = {
--            PI("q_len", n), PI("head_dim", head_dim), PI("gqa", gqa), PI("block_size", bs),
--            PI("causal", 1), PI("window", 0), PI("splits", 1),
--            PS("q_dtype", "bf16"), PS("kv_dtype", "bf16"),
--        };
--        RadArgs a; std::memset(&a, 0, sizeof(a));
--        a.t = ts.data(); a.n_t = (int)ts.size();
--        a.p = ps.data(); a.n_p = (int)ps.size();
--        a.world_size = 1;
+-        std::vector<RadParam> ps = { PI("q_len", n), PI("head_dim", head_dim), PI("gqa", gqa),
+-            PI("block_size", bs), PI("causal", 1), PI("window", 0), PI("splits", 1),
+-            PS("q_dtype", "bf16"), PS("kv_dtype", "bf16") };
+-        RadArgs a = make_args(ts, ps);
 -        const int64_t need = r->scratch ? r->scratch(&a) : 0;
 -        if (need > 0) {
 -            a.scratch = dalloc((size_t)need);
@@ -140,7 +127,7 @@ index 39491e0..a55bb66 100644
 -                    kv[((size_t)((p / bs) * kv_heads + h) * bs + p % bs) * rowe + (size_t)d] =
 -                        h_to_bf16(v);
 -                }
--        st_memcpy(d_kv, kv.data(), kv.size() * 2, hipMemcpyHostToDevice);
+-        dput_into(d_kv, kv);
 -        const bool ok_a = run(rows, d_a);
 -        const bool ok_b = run(q_long, d_b);
 -        if (!ok_a || !ok_b) {
@@ -171,16 +158,14 @@ index 39491e0..a55bb66 100644
  /* A mixed step's attention as the engine issues it (AttnGatedQ::step's per-band issue) at
   * geometry `g` (Qwen3.8-27B's per-rank production geometry for kSplitG6): `nd` decode sequences of
   * the widest verify blocks the decode row holds (64 / gqa query rows and the two below: 8-10 at
-@@ -37480,9 +37354,6 @@ static void device_phase(const Plugin& pl) {
-         attn_split_case(pl, g, n, kv, { { 53, 12000 } }, 16, true, 8, 0);
-         attn_split_case(pl, g, n, kv, { { 64, 9000 }, { 11, 8192 } }, 6, true, 3, 0);
-         attn_split_scratch_case(pl, g, n, kv);
--        /* A row's softmax scale is its own, whatever else the launch carries. bf16 only: the
--         * cache layout does not enter the softmax, and the case costs two small launches. */
--        if (!std::strcmp(kv, "bf16")) attn_prefill_rows_case(pl, g, n);
-     }
-     /* A mixed step's two halves at each geometry's production shape, each with only its band's
-      * declared scratch: up to 15 verify blocks beside chunks of 1 to 640 rows. */
+@@ -36501,7 +36388,6 @@ static void device_phase(const Plugin& pl) {
+             for (const auto& sp : split_specs)
+                 attn_split_case(pl, *sr.g, sr.row, sr.kv, sp.seqs, sp.force, sp.law, sp.lead, sp.tail, sp.dmax);
+             attn_split_scratch_case(pl, *sr.g, sr.row, sr.kv);
+-            if (!std::strcmp(sr.kv, "bf16")) attn_prefill_rows_case(pl, *sr.g, sr.row);
+         }
+         static const struct { const SplitGeo* g; const char* pre; const char* dec; const char* kv; }
+             mixed_rows[] = {
 -- 
 2.56.1
 

@@ -14,13 +14,21 @@ rows in its wave. It is a correctness fix and upstream keeps it on purpose
 On our setup it costs tool-calling quality. Qwen3.8-Flash-Next (FP8-IQ4R), 2x R9700, TP2, `i8` KV,
 BFCL v4 `non_live`, temperature 0.001, one request at a time:
 
-| radiance | BFCL non_live |
-|---|---|
-| 1.12.0 | 84.40 % |
-| 2.1.0 official | 82.96 % |
-| 2.1.0 without `b264e9b` | 84.17 % |
+| radiance | BFCL non_live | `simple` |
+|---|---|---|
+| 1.12.0 | 84.40 % | |
+| 2.1.0 official | 82.96 % | 72.33 % |
+| 2.1.0 without `b264e9b` | 84.17 % | 75.67 % |
+| 2.4.1 official | 83.15 % | 72.58 % |
+| 2.4.1 without `b264e9b` | 83.77 % | 75.08 % |
+| 2.6.0 official | 82.98 % | 72.42 % |
+| 2.6.0 without `b264e9b` | 82.35 % | 71.92 % |
 
 Generation and prefill speed are the same with and without the patch (within 1-2 %).
+
+**On 2.6.0 we measured no gain** (one BFCL run of each). On 2.1.0 and 2.4.1 the revert won 0.6-1.2
+points overall and 2.5-3.3 in `simple`. On 2.6.0 it loses 0.6 overall and 0.5 in `simple`. The
+nightly build goes on, since keeping it costs us nothing, but on 2.6.0 we use the official image.
 
 The trade-off: with the revert, a row's rounding depends again on which rows share its wave, so
 the output can change slightly with the batch and the prefill chunk size. If you need that to be
@@ -31,7 +39,7 @@ stable, use the official image. If you use Flash-Next for tool calls on RDNA4, m
 Image, the official one with this `libr4d.so`:
 
 ```bash
-docker pull ghcr.io/millaguie/radiance-wave-rescale:2.1.0
+docker pull ghcr.io/millaguie/radiance-wave-rescale:2.4.1
 ```
 
 Or only the library, from the [releases](https://github.com/millaguie/radiance-wave-rescale/releases),
@@ -42,6 +50,9 @@ mounted over the official image of the **same version**:
 ```
 
 A `libr4d.so` from one version does not work with another.
+
+`latest` is always the newest upstream version, also when the table above shows no gain for it.
+Pin a version.
 
 libr4d is RDNA4 only (`gfx1201`), as upstream.
 
@@ -61,7 +72,9 @@ CI has no GPU: a release is compiled, not tested. Versions tested on hardware (2
 
 | Version | Tested |
 |---|---|
-| 2.1.0 | yes: BFCL above, speed bench, in daily use |
+| 2.1.0 | yes: BFCL above, speed bench, in daily use until 2026-12-03 |
+| 2.4.1 | yes: BFCL above, speed bench, in daily use since 2026-12-03 |
+| 2.6.0 | yes: BFCL above (no gain), speed bench (same as official) |
 
 ## License
 
